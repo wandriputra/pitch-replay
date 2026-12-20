@@ -23,6 +23,10 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 extract = ["torch>=2.6", "rfdetr>=1.4,<2", "opencv-python>=4.10,<5", "scikit-learn>=1.6", "scipy>=1.15", "supervision>=0.19,<0.31"]
+ai = [
+    "anthropic>=2.22.0",
+    "openai>=3.72.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

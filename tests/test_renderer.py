@@ -317,3 +317,30 @@ def test_compact_hud_leaves_full_pitch_width():
     opts = RenderOptions(width=1920, height=1080, compact_hud=True)
     assert r.pitch_to_px(0, 0, opts)[0] == 960
     assert r.pitch_to_px(52.5, 34, opts)[0] > 1600
+
+
+def test_heatmap_image_is_one_team_on_an_empty_pitch():
+    import numpy as np
+    from pitch_replay.renderer import Renderer
+    from pitch_replay.synthetic import synthetic_clip
+
+    clip = synthetic_clip(2.0)
+    r = Renderer(clip)
+    home = r.heatmap_image("home", 420, 280)
+    away = r.heatmap_image("away", 420, 280)
+    assert home.shape == (280, 420, 3) and home.dtype == np.uint8
+    assert not np.array_equal(home, away)
+    # Same picture whatever frame the viewer is on: no players, no HUD.
+    assert np.array_equal(home, Renderer(clip).heatmap_image("home", 420, 280))
+
+
+def test_heatmap_image_is_smoothed_into_areas():
+    import numpy as np
+    from pitch_replay.renderer import smooth_heat
+
+    h = np.zeros((68, 105))
+    h[34, 52] = 10
+    s = smooth_heat(h, sigma_cells=3)
+    assert s.shape == h.shape
+    assert s[34, 52] == s.max() and s[34, 55] > 0 and s[34, 70] < s.max() * 0.01
+    assert np.isclose(s.sum(), h.sum(), rtol=0.05)

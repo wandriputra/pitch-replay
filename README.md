@@ -37,6 +37,93 @@ with SkillCorner datasets must preserve player `other_data["is_detected"]`
 and frame `other_data["ball_is_detected"]`; datasets without that visibility
 provenance are rejected rather than treated as measured.
 
+## Home menu
+
+Run `uv run --no-editable --extra extract pitch-replay` (no command, or
+`pitch-replay home`) to open a menu instead of typing commands. Drop a video
+on the window, or put it in `videos/`, then calibrate, extract, view and read
+team statistics with a heatmap per team. Saved clips under `build/` open in
+the viewer; when the clip's source video is on disk the footage, with the
+tracked players marked, plays beside the pitch (V toggles it). Results for
+an opened video live in `build/videos/<name>/`.
+
+**Semi-live session (macOS).** *Mulai live session* records a screen region
+with the bundled FFmpeg, in five-minute chunks (`PITCH_REPLAY_CHUNK_S`
+overrides the length). Each finished chunk is listed with its state: needs
+calibration, waiting, extracting, ready, failed or skipped. Calibrate a chunk
+while recording continues; the next chunk's first keyframe is pre-filled,
+unconfirmed, from the previous chunk's last keyframe. Live chunks use a
+six-second keyframe interval. Extraction runs one chunk at a time in the
+background. Skip chunks without match play (pre-match, half-time, adverts);
+delete keyframes over replays. Combined statistics are team-level only:
+teams are matched across chunks by kit colour, and chunks whose colours
+cannot be matched are left out and listed. Sessions are saved under
+`build/live/` and can be reopened to finish calibrating and extracting;
+reopening does not resume recording.
+
+Allow the app that starts pitch-replay (Terminal, iTerm or Visual Studio
+Code) under System Settings › Privacy & Security › Screen Recording, then
+reopen it. Without that permission macOS delivers no frames and the menu
+says so. FFmpeg records whatever is drawn on screen: with two displays pick
+the one showing the broadcast and the menu moves to the other; with one
+display keep app windows off the selected area. Expect results roughly one
+chunk length plus calibration and extraction time behind the broadcast.
+The first extraction downloads the RF-DETR weights once.
+
+## Analyst dashboard
+
+*Lihat* in the home menu opens the dashboard: annotated footage top-left, the
+pitch (space control, team shapes, speeds) top-right and four metric cards
+underneath. `V` cycles dashboard → footage beside pitch → pitch only
+(`pitch-replay view` still starts on the pitch). Click a player in the footage
+or on the pitch to follow it. Running totals include the displayed frame, so
+seeking works both ways. Metric definitions (visible players only):
+
+- **Team distance**: every track's measured step distance; **high-speed
+  running**: distance while the smoothed speed is at least 20 km/h.
+- **Passes**: the ownership-change heuristic. *Progressive*: the ball moves at
+  least 10 m toward the opponent goal. *Line-breaking*: a forward pass with at
+  least two opponents between the start and end along the pitch length.
+- **Ball carries**: one owner (gaps up to 0.4 s) moves the ball at least 3 m;
+  *progressive* once it has advanced 5 m. Counted when the distance is reached.
+- **Pressure**: opponents within 5 m of the current ball carrier, and the
+  nearest. **Field tilt**: share of each team's on-ball frames in its own
+  attacking third.
+- **Players per third**: home defensive, middle and home attacking thirds
+  (left/middle/right when the attacking direction is unknown).
+- Timelines plot the home share of space control and both teams' hull area,
+  with a one-second rolling median; gaps stay gaps.
+
+Directional metrics need a known attacking direction and show a dash
+otherwise. Ball-based metrics depend on ball detection, which broadcast
+footage often misses; treat them as rough indicators, not event data.
+
+## AI analysis (bring your own key)
+
+Install the optional extra (`uv pip install -e ".[dev,extract,ai]"`) and start
+the menu with `uv run --no-editable --extra extract --extra ai pitch-replay`.
+*Pengaturan AI* chooses the provider and stores its API key in the app's data
+folder (`~/Library/Application Support/pitch-replay/credentials.json` on macOS,
+mode 600, one key per provider, outside the repository; override with
+`PITCH_REPLAY_CONFIG_DIR`). *Tes koneksi* checks the key, address and model
+without generating text.
+
+- **Anthropic**: Claude Opus 5.5 (default), Sonnet 5.5 or Haiku 5.5. An optional
+  Base URL points at an Anthropic-compatible gateway or proxy, where any model
+  name may be used.
+- **OpenAI-compatible**: any server with the OpenAI chat completions API, such
+  as OpenRouter (`https://openrouter.ai/api/v1`) or a local Ollama
+  (`http://localhost:11434/v1`, no key needed). Base URL and model name are
+  required. Data then goes to that server instead of Anthropic.
+
+From a clip's statistics, *Analisis AI* lists the visible players; tick some,
+press *Kirim data* and ask questions. Only numbers derived from tracking are
+sent: team totals and the selected players (tracking ID, distance, speeds,
+sprints, high-speed running, mean position, time per third). No footage, file
+names or paths are sent. Replies stream into the chat; usage is billed to your
+provider account. Direct Claude Opus and Sonnet requests use the API's
+server-side refusal fallback; gateways and other providers do not.
+
 ## Commands
 
 ```sh
@@ -81,7 +168,8 @@ or supply their own appropriately licensed build. See the
 | H | Cycle heatmap off / home / away |
 | S | Toggle team shape |
 | I | Toggle HUD |
-| Left click | Select a track; empty pitch clears selection |
+| V | Toggle source footage beside the pitch (when the clip's video exists) |
+| Left click | Select a track on the pitch or on a player in the footage; empty space clears selection. The footage marks the selection with corner brackets and a large smoothed-speed read-out |
 | Esc | Quit |
 
 Resize the window to change the render size. Playback clamps at the ends

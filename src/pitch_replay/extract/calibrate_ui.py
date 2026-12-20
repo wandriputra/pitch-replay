@@ -1,6 +1,7 @@
 """Pygame click tool; all editing state is usable without a display."""
 
 from copy import deepcopy
+import re
 from pathlib import Path
 import os
 import cv2
@@ -15,6 +16,162 @@ from .calibration import (
     camera_motion,
 )
 from .homography import CalibrationError, fit_homography, unproject, project
+from ..app import ui
+
+MARGIN = 24
+HEADER_H = 64
+STRIP_H = 56
+LOUPE = 112
+MIN_W, MIN_H = 800, 600
+PREPLACED = (110, 176, 238)  # oklch(72% 0.11 250): unconfirmed suggestion
+TEMPLATE_BGR = tuple(reversed(ui.ACCENT))  # the accent in OpenCV channel order
+PAPER_BGR = tuple(reversed(ui.PAPER))
+STATE_TEXT = {
+    "empty": ("kosong", ui.INK_3),
+    "pre-placed": ("belum dikonfirmasi", PREPLACED),
+    "fitted": ("cocok", ui.OK),
+    "rejected": ("ditolak", ui.DANGER),
+}
+KEY_LEGEND = [  # most used first: rows that do not fit are dropped from the end
+    ("Klik", "pasang atau konfirmasi titik"),
+    ("Enter", "konfirmasi keyframe"),
+    ("← →", "keyframe sebelum/berikut"),
+    ("Tab", "titik berikutnya"),
+    ("Backspace", "undo"),
+    ("C", "hapus titik keyframe"),
+    ("S / Esc", "simpan / simpan & keluar"),
+    ("Delete", "lewati keyframe"),
+    ("Shift+←→", "geser titik 1 piksel"),
+    ("[ ]", "pratinjau frame"),
+    ("A", "tambah keyframe"),
+    ("Scroll", "zoom di kursor"),
+    ("Klik tengah", "geser tampilan"),
+]
+_SIDE = {"left": "kiri", "right": "kanan"}
+_POS = {"far": "jauh", "near": "dekat", "top": "atas", "bottom": "bawah", **_SIDE}
+
+
+def landmark_label(name: str) -> str:
+    """Readable Indonesian name for a pitch landmark."""
+    parts = name.split("_")
+    try:
+        if name == "centre_spot":
+            return "Titik tengah"
+        if parts[0] == "halfway":
+            return f"Garis tengah · {_POS[parts[1]]}"
+        if parts[:2] == ["centre", "circle"]:
+            return f"Lingkaran tengah · {_POS[parts[2]]}"
+        side, rest = _SIDE[parts[0]], parts[1:]
+        if rest[0] == "corner":
+            return f"Sudut {side} · {_POS[rest[1]]}"
+        if rest == ["penalty", "spot"]:
+            return f"Titik penalti {side}"
+        if rest[:2] == ["penalty", "area"]:
+            return f"Kotak penalti {side} · {_POS[rest[2]]} {_POS[rest[3]]}"
+        if rest[:2] == ["goal", "area"]:
+            return f"Kotak gawang {side} · {_POS[rest[2]]} {_POS[rest[3]]}"
+        if rest[:2] == ["penalty", "arc"]:
+            return f"Busur penalti {side} · {_POS[rest[2]]}"
+    except (KeyError, IndexError):
+        pass
+    return name.replace("_", " ")
+
+
+def status_message(error: str) -> str:
+    """Short Indonesian explanation for the common calibration errors."""
+    if "at least four confirmed landmarks" in error:
+        return "klik minimal 4 titik lalu Enter"
+    if "collinear" in error or "degenerate" in error:
+        return "titik terlalu segaris: sebar ke beberapa garis lapangan"
+    if re.search(r"leave-one-out error (inf|nan) m", error):
+        return "titik tidak konsisten: ada titik yang salah nama atau tidak terlihat (C untuk ulang)"
+    m = re.search(r"leave-one-out error ([\d.]+) m exceeds ([\d.]+) m", error)
+    if m:
+        return f"galat {m.group(1)} m > {m.group(2)} m: periksa titik yang meleset"
+    if "reflected" in error:
+        return "titik tertukar kiri/kanan atau atas/bawah"
+    return error
+
+
+def calibration_layout(sw: int, sh: int) -> dict:
+    """Window regions: header, video pane, sidebar panels and keyframe strip."""
+    side_w = int(min(360, max(240, sw * 0.28)))
+    top = HEADER_H + 16
+    strip = (MARGIN, sh - MARGIN - STRIP_H, sw - 2 * MARGIN, STRIP_H)
+    body_h = strip[1] - 16 - top
+    sidebar = (sw - MARGIN - side_w, top, side_w, body_h)
+    image = (MARGIN, top, sidebar[0] - 16 - MARGIN, body_h)
+    ds = (side_w - 32) / 117  # pitch plus a little margin, in pixels per metre
+    diagram_h = 36 + round(80 * ds) + 34
+    diagram = (sidebar[0], top, side_w, diagram_h)
+    loupe = (sidebar[0], top + diagram_h + 12, side_w, 44 + LOUPE + 16)
+    keys_y = loupe[1] + loupe[3] + 12
+    keys_h = top + body_h - keys_y
+    keys = (sidebar[0], keys_y, side_w, keys_h if keys_h >= 120 else 0)
+    dc = (sidebar[0] + side_w / 2, top + 36 + 40 * ds + 6)
+    return {
+        "header": (0, 0, sw, HEADER_H),
+        "image": image,
+        "sidebar": sidebar,
+        "diagram": diagram,
+        "loupe": loupe,
+        "keys": keys,
+        "strip": strip,
+        "dc": dc,
+        "ds": ds,
+    }
+
+
+def place_labels(markers: dict, active, size_of) -> dict:
+    """Where to put each marker's label so labels never cover markers or each other.
+
+    Tries right, left, above and below each marker; the active landmark is
+    placed first so it always keeps its label. A label with no free spot is
+    omitted (None) rather than drawn over another point.
+    """
+    taken: list[tuple[int, int, int, int]] = []
+
+    def free(box):
+        x, y, w, h = box
+        if any(
+            x < tx + tw and tx < x + w and y < ty + th and ty < y + h
+            for tx, ty, tw, th in taken
+        ):
+            return False
+        return not any(
+            x - 6 < mx < x + w + 6 and y - 6 < my < y + h + 6
+            for mx, my in markers.values()
+        )
+
+    order = sorted(markers, key=lambda n: n != active)
+    result = {}
+    for n in order:
+        mx, my = markers[n]
+        w, h = size_of(n)
+        options = [
+            (mx + 12, my - h // 2),
+            (mx - 12 - w, my - h // 2),
+            (mx - w // 2, my - 12 - h),
+            (mx - w // 2, my + 12),
+        ]
+        spot = next(
+            ((x, y) for x, y in options if free((x - 2, y - 2, w + 4, h + 4))), None
+        )
+        if spot is not None:
+            taken.append((spot[0] - 2, spot[1] - 2, w + 4, h + 4))
+        result[n] = spot
+    return result
+
+
+def _point_label(surface, font, text, pos, colour) -> None:
+    """Label on a translucent dark pill, readable over grass and adverts."""
+    import pygame
+
+    w, h = font.size(text)
+    pill = pygame.Surface((w + 10, h + 4), pygame.SRCALPHA)
+    pill.fill((*ui.PAPER, 200))
+    surface.blit(pill, pos)
+    ui.draw_text(surface, font, text, (pos[0] + 5, pos[1] + 2), colour)
 
 
 def canonical_landmarks(table=LANDMARKS):
@@ -163,6 +320,16 @@ class CalibrationSession:
                 k.confirmed.remove(name)
         self.active_landmark = name
 
+    def clear_keyframe(self) -> None:
+        """Remove every point on the displayed keyframe; Backspace restores them."""
+        if not self.keyframe_frames:
+            return
+        self._remember()
+        k = self.calibration.keyframes[self.current]
+        k.points = {}
+        k.confirmed = []
+        self.active_landmark = canonical_landmarks()[0]
+
     def next_keyframe(self) -> None:
         self.current = min(self.current + 1, max(0, len(self.keyframe_frames) - 1))
 
@@ -302,7 +469,7 @@ def run_calibrate(
         _run_calibrate(reader, out, every_s, max_frames)
 
 
-def _run_calibrate(reader, out, every_s=4.0, max_frames=None):
+def _run_calibrate(reader, out, every_s=4.0, max_frames=None, display=0):
     os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
     import pygame
 
@@ -323,9 +490,9 @@ def _run_calibrate(reader, out, every_s=4.0, max_frames=None):
     pygame.display.init()
     pygame.font.init()
     try:
-        screen = pygame.display.set_mode((1360, 820), pygame.RESIZABLE)
-        pygame.display.set_caption("pitch-replay calibration — far/top is negative y")
-        font = pygame.font.Font(None, 20)
+        screen = pygame.display.set_mode((1440, 900), pygame.RESIZABLE, display=display)
+        pygame.display.set_caption("pitch-replay · kalibrasi")
+        fonts = ui.Fonts()
         clock = pygame.time.Clock()
         table = landmarks(
             session.calibration.pitch_length, session.calibration.pitch_width
@@ -338,9 +505,9 @@ def _run_calibrate(reader, out, every_s=4.0, max_frames=None):
         view = ImageViewport((info.width, info.height), (12, 70, 978, 550))
         while running and (max_frames is None or drawn < max_frames):
             sw, sh = screen.get_size()
-            view.rect = (12, 70, max(160, sw - 370), max(120, sh - 270))
-            dc = (sw - 178, 290)
-            ds = min(3.0, (sh - 270) / 80)
+            lay = calibration_layout(sw, sh)
+            view.rect = lay["image"]
+            dc, ds = lay["dc"], lay["ds"]
             diagram = {
                 n: (round(dc[0] + table[n][0] * ds), round(dc[1] + table[n][1] * ds))
                 for n in names
@@ -350,7 +517,7 @@ def _run_calibrate(reader, out, every_s=4.0, max_frames=None):
                     running = False
                 elif event.type == pygame.VIDEORESIZE:
                     screen = pygame.display.set_mode(
-                        (max(800, event.w), max(600, event.h)), pygame.RESIZABLE
+                        (max(MIN_W, event.w), max(MIN_H, event.h)), pygame.RESIZABLE
                     )
                 elif event.type == pygame.KEYDOWN:
                     key = event.key
@@ -363,6 +530,9 @@ def _run_calibrate(reader, out, every_s=4.0, max_frames=None):
                     elif key == pygame.K_BACKSPACE:
                         if chosen == session.keyframe_frames[session.current]:
                             session.undo()
+                    elif key == pygame.K_c:
+                        if chosen == session.keyframe_frames[session.current]:
+                            session.clear_keyframe()
                     elif key == pygame.K_RETURN:
                         if chosen == session.keyframe_frames[session.current]:
                             session.accept_keyframe()
@@ -415,7 +585,7 @@ def _run_calibrate(reader, out, every_s=4.0, max_frames=None):
                         point = view.to_image(event.pos)
                         if point is not None:
                             session.place_on_frame(chosen, *point)
-                        elif event.pos[0] > sw - 350:
+                        elif pygame.Rect(lay["diagram"]).collidepoint(event.pos):
                             name = min(
                                 diagram,
                                 key=lambda n: np.linalg.norm(
@@ -430,7 +600,51 @@ def _run_calibrate(reader, out, every_s=4.0, max_frames=None):
                 decoded_frame = chosen
             statuses = session.status()
             status = statuses[k.frame]
-            screen.fill((15, 25, 31))
+            screen.fill(ui.PAPER)
+            f = fonts
+            # Header: what is being calibrated, and whether this keyframe fits.
+            ui.panel(screen, lay["header"], ui.PANEL)
+            ui.rule(screen, 0, lay["header"][3] - 1, sw)
+            hy = (lay["header"][3] - f.display_m.get_height()) // 2 + 2
+            x = MARGIN + ui.draw_text(screen, f.display_m, "KALIBRASI", (MARGIN, hy))
+            ui.draw_text(
+                screen,
+                f.display_m,
+                f"  /  {info.path.name}",
+                (x, hy),
+                ui.INK_2,
+                width=max(0, sw // 2 - x),
+            )
+            state_label, state_colour = STATE_TEXT[status["state"]]
+            if status["state"] == "fitted":
+                detail = (
+                    "galat tak diketahui (4 titik)"
+                    if np.isnan(status["residual_m"])
+                    else f"galat {status['residual_m']:.2f} m"
+                )
+            else:
+                detail = status_message(status["error"] or "")
+            seconds = (reader.first + chosen) / info.fps
+            where = (
+                f"keyframe {session.current + 1}/{len(session.keyframe_frames)}"
+                f" · frame {reader.first + chosen} · {int(seconds // 60):02d}:{seconds % 60:04.1f}"
+            )
+            right = sw - MARGIN
+            ui.draw_text(
+                screen, f.mono, where, (right, hy + 8), ui.INK_2, align="right"
+            )
+            right -= f.mono.size(where)[0] + ui.SPACE_LG
+            status_text = f"{state_label}" + (f" · {detail}" if detail else "")
+            room = right - (sw // 2)
+            ui.badge(
+                screen,
+                f.small,
+                ui.fit(f.small, status_text, max(40, room - 20)),
+                state_colour,
+                (right - min(room, f.small.size(status_text)[0] + 14), hy + 9),
+            )
+
+            # Video pane with the fitted template and the clicked points.
             image = decoded.copy()
             if chosen == k.frame and status["H"] is not None:
                 for line in template_lines(
@@ -442,7 +656,7 @@ def _run_calibrate(reader, out, every_s=4.0, max_frames=None):
                             image,
                             [np.clip(pts, -100000, 100000).astype("int32")],
                             False,
-                            (0, 255, 255),
+                            TEMPLATE_BGR,
                             2,
                             cv2.LINE_AA,
                         )
@@ -450,112 +664,230 @@ def _run_calibrate(reader, out, every_s=4.0, max_frames=None):
             x, y, w, h = view.rect
             origin = view.to_screen((0, 0)) - [x, y]
             affine = np.array([[view.scale, 0, origin[0]], [0, view.scale, origin[1]]])
-            pane = cv2.warpAffine(image, affine, (int(w), int(h)))
+            pane = cv2.warpAffine(
+                image, affine, (int(w), int(h)), borderValue=PAPER_BGR
+            )
             rgb = cv2.cvtColor(pane, cv2.COLOR_BGR2RGB)
             screen.blit(pygame.image.frombuffer(rgb, (int(w), int(h)), "RGB"), (x, y))
+            pygame.draw.rect(screen, ui.RULE, view.rect, 1)
+            screen.set_clip(pygame.Rect(*view.rect))
             if chosen == k.frame:
-                screen.set_clip(pygame.Rect(*view.rect))
-                for n, point in k.points.items():
-                    pos = tuple(map(round, view.to_screen(point)))
+                markers = {
+                    n: tuple(map(round, view.to_screen(p))) for n, p in k.points.items()
+                }
+                spots = place_labels(
+                    markers,
+                    session.active_landmark,
+                    lambda n: (
+                        f.small.size(landmark_label(n))[0] + 10,
+                        f.small.get_height() + 4,
+                    ),
+                )
+                for n, pos in markers.items():
                     confirmed = k.confirmed is None or n in k.confirmed
-                    colour = (255, 220, 65) if confirmed else (100, 190, 245)
-                    pygame.draw.circle(screen, colour, pos, 5, 0 if confirmed else 2)
-                    short = (
-                        n.replace("penalty_area", "PA")
-                        .replace("centre_circle", "CC")
-                        .replace("goal_area", "GA")
-                    )
-                    screen.blit(
-                        font.render(short, True, colour), (pos[0] + 7, pos[1] - 10)
-                    )
-                screen.set_clip(None)
+                    colour = ui.ACCENT if confirmed else PREPLACED
+                    if spots[n] is not None:
+                        _point_label(
+                            screen, f.small, landmark_label(n), spots[n], colour
+                        )
+                for n, pos in markers.items():
+                    confirmed = k.confirmed is None or n in k.confirmed
+                    colour = ui.ACCENT if confirmed else PREPLACED
+                    pygame.draw.circle(screen, ui.PAPER, pos, 8)
+                    pygame.draw.circle(screen, colour, pos, 6, 0 if confirmed else 2)
+                    if n == session.active_landmark:
+                        pygame.draw.circle(screen, ui.INK, pos, 11, 1)
+            else:
+                ui.panel(screen, (x + 12, y + 12, w - 24, 34), ui.PANEL)
+                ui.draw_text(
+                    screen, f.small,
+                    f"Pratinjau frame {reader.first + chosen}: klik untuk menambah keyframe di sini, atau ← / → untuk kembali.",
+                    (x + 24, y + 20), ui.ACCENT, width=w - 48,
+                )  # fmt: skip
+            screen.set_clip(None)
+
+            # Sidebar 1: pitch diagram, which landmarks are placed, which is next.
+            dx, dy, dw, dh = lay["diagram"]
+            ui.panel(screen, lay["diagram"])
+            ui.draw_text(screen, f.display_s, "LAPANGAN", (dx + ui.SPACE_MD, dy + 10))
+            confirmed_n = len(k.confirmed_points()) if chosen == k.frame else 0
+            ui.draw_text(
+                screen,
+                f.mono,
+                f"{confirmed_n} titik ✓ · min 4",
+                (dx + dw - ui.SPACE_MD, dy + 14),
+                ui.OK if confirmed_n >= 4 else ui.INK_3,
+                align="right",
+            )
             for line in template_lines():
                 pygame.draw.lines(
                     screen,
-                    (170, 200, 185),
+                    ui.INK_3,
                     False,
                     [(dc[0] + xx * ds, dc[1] + yy * ds) for xx, yy in line],
-                    2,
+                    1,
                 )
+            placed = k.points if chosen == k.frame else {}
             for n, xy in diagram.items():
-                pygame.draw.circle(
-                    screen,
-                    (255, 210, 65) if n == session.active_landmark else (220, 230, 225),
-                    xy,
-                    7 if n == session.active_landmark else 4,
-                )
-            # Cursor loupe gives pixel-level feedback independently of pan/zoom.
+                if n in placed:
+                    confirmed = k.confirmed is None or n in k.confirmed
+                    pygame.draw.circle(
+                        screen,
+                        ui.ACCENT if confirmed else PREPLACED,
+                        xy,
+                        5,
+                        0 if confirmed else 2,
+                    )
+                else:
+                    pygame.draw.circle(screen, ui.INK_2, xy, 3)
+                if n == session.active_landmark:
+                    pygame.draw.circle(screen, ui.INK, xy, 9, 2)
+            ay = dy + dh - 28
+            ui.draw_text(screen, f.small, "Aktif:", (dx + ui.SPACE_MD, ay), ui.INK_2)
+            ui.draw_text(
+                screen,
+                f.body_strong,
+                landmark_label(session.active_landmark),
+                (dx + ui.SPACE_MD + 46, ay - 1),
+                ui.INK,
+                width=dw - 2 * ui.SPACE_MD - 46,
+            )
+            ui.draw_text(
+                screen,
+                f.small,
+                "atas = sisi jauh",
+                (dx + dw - ui.SPACE_MD, dy + 36),
+                ui.INK_3,
+                align="right",
+            )
+
+            # Sidebar 2: loupe for pixel-accurate clicks.
+            lx, ly, lw, lh = lay["loupe"]
+            ui.panel(screen, lay["loupe"])
+            ui.draw_text(screen, f.display_s, "LUP", (lx + ui.SPACE_MD, ly + 10))
+            box = (lx + ui.SPACE_MD, ly + 44, LOUPE, LOUPE)
+            pygame.draw.rect(screen, ui.PAPER, box)
             cursor = view.to_image(pygame.mouse.get_pos())
+            tx = box[0] + LOUPE + ui.SPACE_MD
             if cursor is not None:
                 xx, yy = map(round, cursor)
-                crop = cv2.getRectSubPix(decoded, (50, 50), (float(xx), float(yy)))
-                loupe = cv2.cvtColor(cv2.resize(crop, (150, 150)), cv2.COLOR_BGR2RGB)
-                lp = (sw - 325, sh - 205)
-                screen.blit(pygame.image.frombuffer(loupe, (150, 150), "RGB"), lp)
+                crop = cv2.getRectSubPix(decoded, (40, 40), (float(xx), float(yy)))
+                loupe = cv2.cvtColor(
+                    cv2.resize(crop, (LOUPE, LOUPE), interpolation=cv2.INTER_NEAREST),
+                    cv2.COLOR_BGR2RGB,
+                )
+                screen.blit(
+                    pygame.image.frombuffer(loupe, (LOUPE, LOUPE), "RGB"), box[:2]
+                )
+                c = LOUPE // 2
                 pygame.draw.line(
                     screen,
-                    (255, 210, 65),
-                    (lp[0] + 75, lp[1]),
-                    (lp[0] + 75, lp[1] + 150),
+                    ui.ACCENT,
+                    (box[0] + c, box[1]),
+                    (box[0] + c, box[1] + LOUPE),
                 )
                 pygame.draw.line(
                     screen,
-                    (255, 210, 65),
-                    (lp[0], lp[1] + 75),
-                    (lp[0] + 150, lp[1] + 75),
+                    ui.ACCENT,
+                    (box[0], box[1] + c),
+                    (box[0] + LOUPE, box[1] + c),
                 )
-            state = status["state"]
-            detail = status["error"] or (
-                "error unknown (four points)"
-                if np.isnan(status["residual_m"])
-                else f"error {status['residual_m']:.2f} m"
-            )
-            labels = [
-                (
-                    f"Frame {reader.first + chosen} | keyframe {session.current + 1} of {len(session.keyframe_frames)} | {state}: {detail}",
-                    (12, 15),
-                ),
-                (f"Active: {session.active_landmark} | FAR/TOP = negative y", (12, 40)),
-                (
-                    "Tab landmark | click place/confirm | Shift+arrows nudge | Enter confirm keyframe | Backspace undo",
-                    (12, sh - 100),
-                ),
-                (
-                    "Left/Right keyframe | [ / ] preview | A add | Delete skip keyframe | S save | Esc save & quit",
-                    (12, sh - 75),
-                ),
-                (
-                    "Wheel zoom at cursor | middle-drag pan | yellow filled = confirmed | blue hollow = pre-placed",
-                    (12, sh - 50),
-                ),
-            ]
-            # Strip includes every anchor and its validation state.
-            cell = max(1, (sw - 30) / len(session.keyframe_frames))
-            palette = {
-                "empty": (80, 90, 100),
-                "pre-placed": (75, 150, 210),
-                "fitted": (70, 190, 120),
-                "rejected": (220, 85, 75),
-            }
+                ui.draw_text(screen, f.mono, f"x {xx}", (tx, box[1] + 4), ui.INK)
+                ui.draw_text(screen, f.mono, f"y {yy}", (tx, box[1] + 24), ui.INK)
+                ui.draw_text(
+                    screen,
+                    f.small,
+                    "Klik untuk memasang",
+                    (tx, box[1] + 56),
+                    ui.INK_2,
+                    width=lx + lw - tx - ui.SPACE_MD,
+                )
+                ui.draw_text(
+                    screen, f.small, "titik aktif.", (tx, box[1] + 74), ui.INK_2
+                )
+            else:
+                ui.draw_text(
+                    screen, f.small, "Arahkan kursor", (tx, box[1] + 4), ui.INK_3
+                )
+                ui.draw_text(screen, f.small, "ke video.", (tx, box[1] + 22), ui.INK_3)
+            pygame.draw.rect(screen, ui.RULE, box, 1)
+
+            # Sidebar 3: keyboard legend, as many rows as fit.
+            kx, ky, kw, kh = lay["keys"]
+            if kh:
+                ui.panel(screen, lay["keys"])
+                ui.draw_text(screen, f.display_s, "TOMBOL", (kx + ui.SPACE_MD, ky + 10))
+                row_y = ky + 44
+                key_col = max(f.mono.size(t)[0] for t, _ in KEY_LEGEND) + 12
+                for key_text, action in KEY_LEGEND:
+                    if row_y + 20 > ky + kh - 8:
+                        break
+                    kw_text = f.mono.size(key_text)[0] + 12
+                    ui.panel(screen, (kx + ui.SPACE_MD, row_y, kw_text, 20), ui.RAISED)
+                    ui.draw_text(
+                        screen,
+                        f.mono,
+                        key_text,
+                        (kx + ui.SPACE_MD + 6, row_y + 2),
+                        ui.INK,
+                    )
+                    ui.draw_text(
+                        screen,
+                        f.small,
+                        action,
+                        (kx + ui.SPACE_MD + key_col + 12, row_y + 2),
+                        ui.INK_2,
+                        width=kw - key_col - 12 - 2 * ui.SPACE_MD,
+                    )
+                    row_y += 22
+
+            # Keyframe strip: time and validation state of every anchor.
+            sx, sy, sw_, sh_ = lay["strip"]
+            n_kf = len(session.keyframe_frames)
+            cell = sw_ / n_kf
             for i, anchor in enumerate(session.calibration.keyframes):
                 st = statuses[anchor.frame]
+                label, colour = STATE_TEXT[st["state"]]
+                rect = pygame.Rect(
+                    round(sx + i * cell), sy, max(2, round(cell) - 4), sh_
+                )
+                ui.panel(screen, rect, ui.PANEL)
                 pygame.draw.rect(
                     screen,
-                    palette[st["state"]],
-                    pygame.Rect(12 + i * cell, sh - 155, max(1, cell - 3), 30),
-                    0 if i != session.current else 3,
+                    colour,
+                    (rect.x, rect.y, rect.w, 4),
+                    border_top_left_radius=ui.RADIUS,
+                    border_top_right_radius=ui.RADIUS,
                 )
-                if cell > 55:
-                    screen.blit(
-                        font.render(
-                            f"{reader.first + anchor.frame} {st['state']}",
-                            True,
-                            (240, 240, 240),
-                        ),
-                        (15 + i * cell, sh - 150),
+                if i == session.current:
+                    pygame.draw.rect(
+                        screen, ui.ACCENT, rect, 2, border_radius=ui.RADIUS
                     )
-            for text, xy in labels:
-                screen.blit(font.render(text, True, (230, 238, 240)), xy)
+                if rect.w > 56:
+                    t = (reader.first + anchor.frame) / info.fps
+                    ui.draw_text(
+                        screen,
+                        f.mono,
+                        f"{int(t // 60):02d}:{t % 60:04.1f}",
+                        (rect.x + 8, rect.y + 12),
+                        ui.INK if i == session.current else ui.INK_2,
+                    )
+                    ui.draw_text(
+                        screen,
+                        f.small,
+                        label,
+                        (rect.x + 8, rect.y + 31),
+                        colour,
+                        width=rect.w - 16,
+                    )
+            # Preview marker: where the displayed frame sits on the timeline.
+            if chosen != k.frame and info.n_frames > 1:
+                mx = sx + (chosen / (info.n_frames - 1)) * (sw_ - 4)
+                pygame.draw.polygon(
+                    screen,
+                    ui.ACCENT,
+                    [(mx - 5, sy - 8), (mx + 5, sy - 8), (mx, sy - 2)],
+                )
             pygame.display.flip()
             drawn += 1
             clock.tick(30)

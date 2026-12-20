@@ -186,3 +186,143 @@ def test_loop_decodes_frame_once_and_only_refits_edits(tmp_path, monkeypatch):
     with VideoReader(path) as r:
         _run_calibrate(r, tmp_path / "c.json", max_frames=4)
     assert calls == [0]
+
+
+def test_clear_keyframe_removes_all_points_and_can_be_undone(session):
+    session.select_landmark("centre_spot")
+    session.place(1, 2)
+    session.place(3, 4)
+    session.accept_keyframe()
+    before = deepcopy_points(session)
+    session.clear_keyframe()
+    k = session.calibration.keyframes[0]
+    assert k.points == {} and k.confirmed == []
+    assert session.active_landmark == canonical_first()
+    session.undo()
+    assert deepcopy_points(session) == before
+
+
+def test_clear_keyframe_only_touches_current_keyframe(session):
+    session.select_landmark("centre_spot")
+    session.place(1, 2)
+    session.next_keyframe()
+    session.select_landmark("centre_spot")
+    session.place(5, 6)
+    session.clear_keyframe()
+    assert session.calibration.keyframes[1].points == {}
+    assert session.calibration.keyframes[0].points == {"centre_spot": (1.0, 2.0)}
+
+
+def test_c_key_clears_points_in_window(tmp_path, monkeypatch):
+    import pygame
+    from pitch_replay.extract.calibrate_ui import _run_calibrate
+    from pitch_replay.extract.video import VideoReader
+    from test_calibration import calibration
+
+    monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+    path = tmp_path / "pan.mp4"
+    hs, _ = make_broadcast(synthetic_clip(2.1, 10), path)
+    out = tmp_path / "cal.json"
+    save_calibration(calibration(hs, 10, [0, 20]), out)
+    events = [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_c, mod=0)]
+    monkeypatch.setattr(pygame.event, "get", lambda: events)
+    with VideoReader(path) as r:
+        _run_calibrate(r, out, max_frames=1)
+    saved = load_calibration(out)
+    assert saved.keyframes[0].points == {} and saved.keyframes[1].points
+
+
+def deepcopy_points(session):
+    k = session.calibration.keyframes[session.current]
+    return dict(k.points), list(k.confirmed or [])
+
+
+def canonical_first():
+    from pitch_replay.extract.calibrate_ui import canonical_landmarks
+
+    return canonical_landmarks()[0]
+
+
+def _inside(inner, outer):
+    ix, iy, iw, ih = inner
+    ox, oy, ow, oh = outer
+    return ox <= ix and oy <= iy and ix + iw <= ox + ow and iy + ih <= oy + oh
+
+
+def _overlap(a, b):
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah
+
+
+@pytest.mark.parametrize("size", [(1360, 820), (1440, 900), (800, 600), (2400, 1400)])
+def test_layout_regions_never_overlap(size):
+    from pitch_replay.extract.calibrate_ui import calibration_layout
+
+    sw, sh = size
+    lay = calibration_layout(sw, sh)
+    window = (0, 0, sw, sh)
+    main = ["header", "image", "sidebar", "strip"]
+    for name in main:
+        assert _inside(lay[name], window), name
+    for i, a in enumerate(main):
+        for b in main[i + 1 :]:
+            assert not _overlap(lay[a], lay[b]), (a, b)
+    for part in ("diagram", "loupe", "keys"):
+        if lay[part][3]:
+            assert _inside(lay[part], lay["sidebar"]), part
+    assert not _overlap(lay["diagram"], lay["loupe"])
+    assert lay["keys"][3] == 0 or not _overlap(lay["loupe"], lay["keys"])
+    assert lay["image"][2] >= 320 and lay["image"][3] >= 240
+
+
+def test_landmark_labels_are_readable():
+    from pitch_replay.extract.calibrate_ui import landmark_label
+
+    assert landmark_label("centre_spot") == "Titik tengah"
+    assert (
+        landmark_label("left_penalty_area_top_right")
+        == "Kotak penalti kiri · atas kanan"
+    )
+    assert landmark_label("halfway_far") == "Garis tengah · jauh"
+    assert landmark_label("right_penalty_arc_near") == "Busur penalti kanan · dekat"
+    assert landmark_label("unknown_thing") == "unknown thing"
+
+
+def test_status_messages_are_translated():
+    from pitch_replay.extract.calibrate_ui import status_message
+
+    assert (
+        status_message("at least four confirmed landmarks required")
+        == "klik minimal 4 titik lalu Enter"
+    )
+    assert "segaris" in status_message(
+        "collinear or degenerate landmark basis (no four with no three collinear)"
+    )
+    assert (
+        status_message("leave-one-out error 4.12 m exceeds 3 m")
+        == "galat 4.12 m > 3 m: periksa titik yang meleset"
+    )
+    assert status_message("something new") == "something new"
+
+
+def test_point_labels_avoid_markers_and_each_other():
+    from pitch_replay.extract.calibrate_ui import place_labels
+
+    size = lambda text: (100, 18)  # noqa: E731
+    markers = {"a": (100, 100), "b": (150, 100), "c": (400, 400)}
+    spots = place_labels(markers, active="b", size_of=size)
+    assert spots["b"] is not None and spots["c"] is not None
+    boxes = [(*xy, 100, 18) for xy in spots.values() if xy]
+    for i, (x1, y1, w1, h1) in enumerate(boxes):
+        for x2, y2, w2, h2 in boxes[i + 1 :]:
+            assert not (x1 < x2 + w2 and x2 < x1 + w1 and y1 < y2 + h2 and y2 < y1 + h1)
+        for mx, my in markers.values():
+            assert not (x1 - 6 < mx < x1 + w1 + 6 and y1 - 6 < my < y1 + h1 + 6)
+
+
+def test_infinite_error_explains_mislabelled_points():
+    from pitch_replay.extract.calibrate_ui import status_message
+
+    msg = status_message("leave-one-out error inf m exceeds 3 m")
+    assert "salah nama" in msg and "inf" not in msg

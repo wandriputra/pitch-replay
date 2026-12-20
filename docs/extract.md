@@ -35,9 +35,9 @@ A consistent mislabelling can still fit geometrically: visually check the
 projected template against multiple pitch lines. Residuals and flow disagreement
 are diagnostics, not independently established ground-truth accuracy.
 
-The resizable 1360×820 window letterboxes the image. Scroll zooms at the cursor,
+The resizable 1440×900 window letterboxes the image beside a pitch diagram, loupe and key legend. Scroll zooms at the cursor,
 middle-drag pans, and a cursor loupe helps precise placement. Placed points have
-short labels; the keyframe strip shows empty, pre-placed, fitted, or rejected
+readable labels that move aside rather than cover other points; the keyframe strip shows empty, pre-placed, fitted, or rejected
 states, with the current keyframe number and residual/reason above it. Frames
 are decoded once per selection; fits are cached until edits and the loop is
 capped at 30 fps.
@@ -49,6 +49,7 @@ capped at 30 fps.
 | Shift + arrows | Nudge selected point one source pixel and confirm it |
 | Enter | Explicitly confirm all points on the displayed keyframe |
 | Backspace | Undo the last placement/edit on this keyframe |
+| C | Clear every point on the displayed keyframe (Backspace restores them) |
 | `[` / `]` | Preview previous / next source frame |
 | A | Add a keyframe at the previewed frame (clicking also adds it) |
 | Delete | Remove an uncalibratable keyframe; one is always retained |

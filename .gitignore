@@ -9,3 +9,5 @@ dist/
 .DS_Store
 *.mp4
 .ruff_cache/
+videos/
+.superpowers/

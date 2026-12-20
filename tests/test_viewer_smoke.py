@@ -42,7 +42,10 @@ def test_keyboard_mouse_and_resize(monkeypatch):
     ]
     monkeypatch.setattr(pygame.event, "get", lambda: events)
     run_viewer(synthetic_clip(1), opts, max_frames=1)
-    assert (opts.width, opts.height) == (800, 450)
+    from pitch_replay.transport import BAR_H
+
+    # The replay fills the window above the playback controls.
+    assert (opts.width, opts.height) == (800, 450 - BAR_H)
     assert (
         opts.labels == "speed"
         and opts.control
@@ -53,3 +56,24 @@ def test_keyboard_mouse_and_resize(monkeypatch):
     )
     assert opts.heatmap == "home" and opts.selected_track is None
     assert not pygame.display.get_init()
+
+
+def test_viewer_redraws_only_when_something_changes(monkeypatch):
+    monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+    import pygame
+
+    from pitch_replay import renderer as renderer_module
+
+    calls = []
+    original = renderer_module.Renderer.frame_image
+
+    def counted(self, frame, opts):
+        calls.append(frame)
+        return original(self, frame, opts)
+
+    monkeypatch.setattr(renderer_module.Renderer, "frame_image", counted)
+    space = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_SPACE)
+    batches = iter([[space]])  # pause on the first frame, then nothing happens
+    monkeypatch.setattr(pygame.event, "get", lambda: next(batches, []))
+    run_viewer(synthetic_clip(1.0), RenderOptions(width=320, height=180), max_frames=6)
+    assert len(calls) == 1

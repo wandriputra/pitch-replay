@@ -2,10 +2,7 @@
 
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import replace
 
-import numpy as np
-import pandas as pd
 import os
 from pathlib import Path
 import subprocess
@@ -14,6 +11,7 @@ import tempfile
 import imageio_ffmpeg
 
 from .renderer import Renderer, RenderOptions
+from .side_by_side import SideBySide, source_video
 from .tracking import Clip, frame_range
 
 
@@ -47,20 +45,10 @@ def render_video(
         raise ValueError("nothing to render")
     executable = _ffmpeg_executable()
     renderer = Renderer(clip)
-    source_path = video if video is not None else clip.meta.source_video
-    if side_by_side and (source_path is None or not Path(source_path).is_file()):
+    if side_by_side and source_video(clip, video) is None:
         raise ValueError(
             "side-by-side render requires an existing source video; use --video PATH"
         )
-    boxes = pd.DataFrame(columns=["frame", "track_id", "x1", "y1", "x2", "y2"])
-    if (
-        side_by_side
-        and clip._folder is not None
-        and (clip._folder / "boxes.parquet").exists()
-    ):
-        boxes = pd.read_parquet(clip._folder / "boxes.parquet")
-    by_frame = {int(f): g for f, g in boxes.groupby("frame")}
-    roles = clip.frames.drop_duplicates("track_id").set_index("track_id").role.to_dict()
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(
@@ -102,67 +90,16 @@ def render_video(
     process = None
     resources = ExitStack()
     try:
-        reader = None
+        composer = None
         if side_by_side:
-            from .extract import require_extract
-
-            require_extract()
-            from .extract.video import VideoReader
-            from .extract.annotate import annotate_frame
-            import cv2
-
-            reader = resources.enter_context(
-                VideoReader(Path(source_path), clip.meta.video_start_s)
+            composer = resources.enter_context(
+                SideBySide(clip, renderer, video, frames_needed=stop)
             )
-            if (
-                not np.isclose(reader.info.fps, clip.meta.fps, rtol=0.001)
-                or reader.info.n_frames < stop
-            ):
-                raise ValueError(
-                    "source video frame rate or duration does not match tracking clip"
-                )
-            left_width = opts.width // 2
-            replay_opts = replace(opts, width=opts.width - left_width, compact_hud=True)
 
         def image_for_frame(frame):
-            if reader is None:
+            if composer is None:
                 return renderer.frame_image(frame, opts)
-            source = reader.read(frame)
-            scale = min(left_width / source.shape[1], opts.height / source.shape[0])
-            w, h = (
-                max(1, round(source.shape[1] * scale)),
-                max(1, round(source.shape[0] * scale)),
-            )
-            scaled_boxes = by_frame.get(frame, boxes.iloc[:0]).copy()
-            scaled_boxes[["x1", "x2"]] *= w / source.shape[1]
-            scaled_boxes[["y1", "y2"]] *= h / source.shape[0]
-            resized = cv2.resize(source, (w, h), interpolation=cv2.INTER_AREA)
-            if opts.label_mode == "speed":
-                speeds = {
-                    int(t): renderer._smooth.get((frame, int(t)), float("nan"))
-                    for t in scaled_boxes.track_id
-                }
-                annotated = annotate_frame(
-                    resized,
-                    scaled_boxes,
-                    roles,
-                    renderer.colours,
-                    opts.labels,
-                    speeds=speeds,
-                )
-            else:
-                annotated = annotate_frame(
-                    resized,
-                    scaled_boxes,
-                    roles,
-                    renderer.colours,
-                    opts.label_mode == "id",
-                )
-            canvas = np.zeros((opts.height, opts.width, 3), np.uint8)
-            x, y = (left_width - w) // 2, (opts.height - h) // 2
-            canvas[y : y + h, x : x + w] = annotated
-            canvas[:, left_width:] = renderer.frame_image(frame, replay_opts)
-            return canvas
+            return composer.compose(frame, opts)
 
         # A file avoids pipe-buffer deadlocks even if the encoder is very noisy.
         with tempfile.TemporaryFile() as errors:

@@ -38,6 +38,13 @@ class Playback:
         self.position += delta_s * self.fps
         self._clamp()
 
+    def seek_to(self, position: float) -> None:
+        """Jump to an absolute (fractional) frame, e.g. from a seek bar."""
+        if not math.isfinite(position):
+            raise ValueError("seek position must be finite")
+        self.position = float(position)
+        self._clamp()
+
     def set_speed(self, speed: float) -> None:
         if speed not in SPEEDS:
             raise ValueError(f"speed must be one of {SPEEDS}")

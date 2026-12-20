@@ -42,6 +42,18 @@ class RenderOptions:
             raise ValueError("labels must be id, speed or off")
 
 
+def smooth_heat(h: np.ndarray, sigma_cells: float = 3.0) -> np.ndarray:
+    """Separable Gaussian blur (zero padding), so sparse tracks read as areas."""
+    radius = max(1, round(3 * sigma_cells))
+    x = np.arange(-radius, radius + 1)
+    kernel = np.exp(-0.5 * (x / sigma_cells) ** 2)
+    kernel /= kernel.sum()
+    out = np.apply_along_axis(
+        lambda r: np.convolve(r, kernel, mode="same"), 1, h.astype(float)
+    )
+    return np.apply_along_axis(lambda c: np.convolve(c, kernel, mode="same"), 0, out)
+
+
 def _colour(hex_colour, alpha=1.0):
     return skia.ColorSetARGB(
         round(255 * alpha), *[int(hex_colour[i : i + 2], 16) for i in (1, 3, 5)]
@@ -245,6 +257,32 @@ class Renderer:
                 rgba, colorType=skia.ColorType.kRGBA_8888_ColorType
             )
         return self._heat_images[role]
+
+    def heatmap_image(self, role: str, width: int, height: int) -> np.ndarray:
+        """Whole-clip presence of one team on an otherwise empty pitch (RGB)."""
+        if role not in ("home", "away"):
+            raise ValueError("role must be home or away")
+        opts = RenderOptions(width=width, height=height, hud=False, labels=False)
+        surface = skia.Surface(width, height)
+        canvas = surface.getCanvas()
+        canvas.drawImage(self._pitch_layer(opts), 0, 0)
+        length, pitch_width = self.clip.meta.pitch_length, self.clip.meta.pitch_width
+        rect = skia.Rect.MakeLTRB(
+            *self.pitch_to_px(-length / 2, -pitch_width / 2, opts),
+            *self.pitch_to_px(length / 2, pitch_width / 2, opts),
+        )
+        heat = smooth_heat(self._heats[role])
+        rgba = np.zeros((*heat.shape, 4), dtype=np.uint8)
+        rgba[:, :, :3] = [int(self.colours[role][i : i + 2], 16) for i in (1, 3, 5)]
+        rgba[:, :, 3] = (np.sqrt(heat / max(heat.max(), 1e-9)) * 225).astype("uint8")
+        layer = skia.Image.fromarray(
+            rgba, colorType=skia.ColorType.kRGBA_8888_ColorType
+        )
+        canvas.drawImageRect(layer, rect, skia.SamplingOptions(skia.FilterMode.kLinear))
+        rgba = surface.makeImageSnapshot().toarray(
+            colorType=skia.ColorType.kRGBA_8888_ColorType
+        )
+        return np.ascontiguousarray(rgba[:, :, :3])
 
     def frame_image(self, frame: int, opts: RenderOptions) -> np.ndarray:
         surface = skia.Surface(opts.width, opts.height)
